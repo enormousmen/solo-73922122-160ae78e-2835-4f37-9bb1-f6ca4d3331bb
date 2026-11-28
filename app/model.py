@@ -13,6 +13,9 @@
   所以暂存占满时空闲执行器仍可补做头段，而不会去拿更远的段。
 * 归档由若干独立 gzip 成员顺序拼接而成，每个段恰好一个成员；
   ``gzip -d`` 对多成员 gzip 按序解压，逐字节还原原日志。
+* 拼接泵在写归档的同时维护 ``archive.index``（成员偏移/长度/LF 数/尾标志），
+  支撑“边拼边读”：值班员可按起止行号提取已拼好部分的日志原文，
+  只解压并完整校验与所选行相交的成员（见 ``app/extract.py``）。
 """
 
 from __future__ import annotations
@@ -25,6 +28,9 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
+
+from .extract import (IndexInconsistentError, MemberCorruptError,
+                      extract_indexed, extract_lines, load_index)
 
 # 段大小固定 64 KiB，最后一段允许不足。
 CHUNK_SIZE = 64 * 1024
@@ -93,6 +99,9 @@ class Job:
         self.parts_dir = os.path.join(self.dir, "parts")
         os.makedirs(self.parts_dir, exist_ok=True)
         self.archive_path = os.path.join(self.dir, "archive.gz")
+        # 成员索引：每行 "偏移 长度 LF数 尾标志"，与归档在同一临界区追加，
+        # 供按行提取时只定位/解压相交成员。
+        self.index_path = os.path.join(self.dir, "archive.index")
 
         self._split_input()
 
@@ -102,6 +111,13 @@ class Job:
         self.next_attempt = 0
         self.next_to_write = 0  # 下一个该按序拼接的段号
         self.assembled_bytes = 0  # 已拼接的原始字节数（用于进度展示）
+        # 已拼入归档的完整行数（以 LF 结尾的行）。未带 LF 的末行只在
+        # 作业完成后才计入可读范围。
+        self.readable_complete_lines = 0
+        # 已拼入归档的 gzip 成员字节数（== 下一个成员的归档内偏移）。
+        self.assembled_member_bytes = 0
+        # 完成时若末行不带 LF 则补 1 行（拼接中不开放该行）。
+        self._final_extra_line = 0
         # 空文件没有任何段，直接进入完成态（下载得到空归档）。
         self.status = "DONE" if self.total_chunks == 0 else "RUNNING"
         self.error: Optional[str] = None
@@ -253,31 +269,124 @@ class Job:
     def _pump_assembly_locked(self) -> None:
         """把从 next_to_write 开始连续就绪的段按序拼进归档。"""
         # 以二进制追加方式逐成员拼接；每个 part 都是独立 gzip 成员。
-        with open(self.archive_path, "ab") as archive:
+        # 归档与成员索引在同一临界区写入，提取时才能按索引直接定位成员。
+        with open(self.archive_path, "ab") as archive, \
+                open(self.index_path, "a", encoding="ascii") as index:
             while self.next_to_write < len(self.chunks):
                 chunk = self.chunks[self.next_to_write]
                 if chunk.state != "DONE":
                     break
+                member_offset = self.assembled_member_bytes
                 with open(chunk.member_path, "rb") as part:
                     while True:
                         block = part.read(1024 * 1024)
                         if not block:
                             break
                         archive.write(block)
+                member_len = os.path.getsize(chunk.member_path)
                 chunk.state = "ASSEMBLED"
                 self.assembled_bytes += os.path.getsize(
                     self._chunk_input_path(chunk.idx))
+                # 段原文是定界事实来源：按 LF 数出本段贡献的完整行数，
+                # 并记录末 LF 后是否还有字节（触及下一行）。
+                with open(self._chunk_input_path(chunk.idx), "rb") as raw:
+                    raw_data = raw.read()
+                lf_count = raw_data.count(b"\n")
+                trailing = 1 if raw_data and not raw_data.endswith(b"\n") else 0
+                self.readable_complete_lines += lf_count
+                self.assembled_member_bytes += member_len
+                index.write(f"{member_offset} {member_len} {lf_count} "
+                            f"{trailing}\n")
                 self.next_to_write += 1
                 self.log("assemble", f"段 {chunk.idx} 已按序拼入归档")
+            # 整个泵在锁内完成并在此落盘：外部一旦能观察到
+            # readable_complete_lines 增长，索引行必然已同步可见，
+            # 提取方（快照后可并发读盘）永远拿到一致视图。
             archive.flush()
             os.fsync(archive.fileno())
+            index.flush()
+            os.fsync(index.fileno())
 
     def _maybe_finish_locked(self) -> None:
         if self.status == "RUNNING" and all(
                 c.state == "ASSEMBLED" for c in self.chunks):
             self.status = "DONE"
+            # 未带 LF 的末行只在完成后才计入可读范围。
+            self._final_extra_line = 1 if (self.input_size > 0
+                                           and self._last_byte_is_not_lf()) else 0
             self.log("done", f"全部 {len(self.chunks)} 段拼接完成，归档可下载")
             self.cond.notify_all()
+
+    # ------------------------------------------------------------- 边拼边读
+    def readable_lines(self) -> int:
+        """提取开始时点的可读行数（1 起计行的上界）。
+
+        * 拼接中：只开放已写入 LF 的完整行；未带 LF 的末行等作业完成后再开放。
+        * 完成后：全部行可读——末行即使不带 LF 也计入。
+        """
+        with self.lock:
+            return self.readable_complete_lines + self._final_extra_line
+
+    def _last_byte_is_not_lf(self) -> bool:
+        try:
+            with open(self.upload_path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                return f.read(1) != b"\n"
+        except OSError:
+            return False
+
+    def extract_lines(self, start: int, end: int) -> dict:
+        """按起止行号（1 起、闭区间）从 archive.gz 提取日志原文。
+
+        每次提取按**提取开始时**的可读范围处理：先快照当时的可读行数，
+        超出范围直接拒绝并提示该快照值；提取期间后续成员照常拼接，
+        新拼入的行对本次提取不可见（下次提取才可见）。
+
+        只解压并完整校验与所选行相交的 gzip 成员；遇成员损坏整次失败
+        并报段号，其他完好区间仍可再次提取。
+        """
+        if start < 1:
+            return {"ok": False, "reason": "起始行号必须 >= 1（行号从 1 起）"}
+        if end < start:
+            return {"ok": False, "reason": "结束行号必须 >= 起始行号"}
+        readable = self.readable_lines()  # 提取开始时的可读范围快照
+        if readable == 0:
+            return {"ok": False, "reason": "当前可读行数为 0，暂无可提取的完整行",
+                    "readable": 0}
+        if end > readable:
+            return {"ok": False,
+                    "reason": f"超出范围：当前可读 {readable} 行"
+                              f"（请求 {start}..{end}）",
+                    "readable": readable}
+        try:
+            content, actual_start, actual_end = self._extract_from_archive(
+                start, end)
+        except MemberCorruptError as exc:
+            self.log("extract",
+                     f"提取第 {start}..{end} 行失败：段 {exc.member_index} 成员损坏"
+                     f"（{exc.detail}）")
+            return {"ok": False, "member": exc.member_index,
+                    "reason": str(exc), "readable": readable}
+        except ValueError as exc:
+            # 索引/归档与快照不一致等意外情况：干净地拒绝，不抛 500。
+            self.log("extract", f"提取第 {start}..{end} 行失败：{exc}")
+            return {"ok": False, "reason": f"提取失败：{exc}",
+                    "readable": readable}
+        self.log("extract",
+                 f"提取第 {actual_start}..{actual_end} 行完成"
+                 f"（{len(content)} 字节，快照可读 {readable} 行）")
+        return {"ok": True, "content": content,
+                "start": actual_start, "end": actual_end,
+                "readable": readable}
+
+    def _extract_from_archive(self, start: int, end: int):
+        """优先按成员索引只解压相交成员；索引异常时回退顺序扫描。"""
+        try:
+            entries = load_index(self.index_path)
+        except (OSError, IndexInconsistentError) as exc:
+            self.log("extract", f"成员索引不可用（{exc}），回退顺序扫描提取")
+            return extract_lines(self.archive_path, start, end)
+        return extract_indexed(self.archive_path, entries, start, end)
 
     # --------------------------------------------------------- 暂扣 / 补做 / 放行
     def hold_chunk(self, idx: int) -> dict:
@@ -397,6 +506,7 @@ class Job:
                 "max_buffered": MAX_BUFFERED,
                 "input_size": self.input_size,
                 "assembled_bytes": self.assembled_bytes,
+                "readable_lines": self.readable_lines(),
                 "progress": (self.assembled_bytes / self.input_size
                              if self.input_size else 1.0),
                 "chunks": [c.to_dict() for c in self.chunks],

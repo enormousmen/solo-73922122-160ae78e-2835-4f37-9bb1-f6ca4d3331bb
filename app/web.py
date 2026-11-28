@@ -1,4 +1,4 @@
-"""Flask 网页层：上传、作业监控、暂扣/补做/放行操作、归档下载。"""
+"""Flask 网页层：上传、作业监控、暂扣/补做/放行操作、归档下载、按行提取。"""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import os
 import time
 import uuid
 
-from flask import (Flask, abort, jsonify, redirect, render_template,
-                   request, send_file, url_for)
+from flask import (Flask, Response, abort, jsonify, redirect,
+                   render_template, request, send_file, url_for)
 from werkzeug.utils import secure_filename
 
 from .model import CHUNK_SIZE, JobRegistry
@@ -131,6 +131,34 @@ def download(job_id: str):
     return send_file(job.archive_path, mimetype="application/gzip",
                      as_attachment=True, download_name=download_name,
                      conditional=True)
+
+
+@app.get("/jobs/<job_id>/extract")
+def extract(job_id: str):
+    """边拼边读：按起止行号（1 起、闭区间）下载日志原文。
+
+    每次按提取开始时的可读范围处理；越界拒绝并提示当时可读行数。
+    成员损坏时整次失败并返回段号，其他完好区间仍可提取。
+    """
+    job = _get_job_or_404(job_id)
+    try:
+        start = int(request.args.get("start", ""))
+        end = int(request.args.get("end", ""))
+    except ValueError:
+        return _json_error("start/end 必须是整数行号（从 1 起）")
+    result = job.extract_lines(start, end)
+    if not result.get("ok"):
+        code = 422 if "member" in result else 409
+        return jsonify(result), code
+    base = os.path.splitext(job.original_name)[0] or "log"
+    name = f"{base}.L{result['start']}-{result['end']}.log"
+    return Response(result["content"], mimetype="text/plain; charset=utf-8",
+                    headers={
+                        "Content-Disposition": f"attachment; filename={name}",
+                        "X-Extract-Start": str(result["start"]),
+                        "X-Extract-End": str(result["end"]),
+                        "X-Readable-Lines": str(result["readable"]),
+                    })
 
 
 @app.get("/healthz")

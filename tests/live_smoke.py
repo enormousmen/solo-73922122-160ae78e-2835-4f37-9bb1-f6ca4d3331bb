@@ -1,4 +1,10 @@
-"""真实 HTTP 冒烟：上传 -> 暂扣 -> 补做 -> 放行 -> 下载校验。仅用于手动验证。"""
+"""真实 HTTP 冒烟：上传 -> 暂扣 -> 补做 -> 放行 -> 下载校验 -> 边拼边读/坏段隔离。
+
+运行前先启动服务（默认 DATA_DIR=./data）：
+    DATA_DIR=/tmp/arch-live-data python -m app.web
+然后：
+    python -I tests/live_smoke.py
+"""
 import gzip
 import json
 import os
@@ -9,6 +15,7 @@ import uuid
 
 BASE = "http://127.0.0.1:8000"
 CHUNK = 64 * 1024
+DATA_DIR = os.environ.get("DATA_DIR", os.path.join(os.getcwd(), "data"))
 
 
 def http(method, path, data=None, headers=None):
@@ -108,6 +115,90 @@ def main():
         n += 1
     print("gzip members:", n)
     assert n == 5
+    print("LIVE SMOKE PART 1 PASS")
+
+    extract_smoke()
+
+
+def line_bytes(n):
+    head = f"L{n:08d}:".encode()
+    return head + b"." * (128 - len(head) - 1) + b"\n"
+
+
+def extract_smoke():
+    """边拼边读 + 坏段隔离（针对真实 HTTP 服务）。"""
+    print("\n--- extract smoke ---")
+    tail = b"TAIL-LINE-NO-LF"
+    payload = b"".join(line_bytes(i) for i in range(1, 4 * 512 + 1)) + tail
+    src = "/tmp/arch-live-lines.log"
+    with open(src, "wb") as f:
+        f.write(payload)
+
+    # 末段（段 4）压慢 3 秒，留出“拼接中”窗口。
+    body, headers = multipart(src, "logfile", "lines.log", slow="4:3")
+    code, _ = http("POST", "/jobs", body, headers)
+    assert code == 200, code
+    job = _latest_id()
+    print("extract job:", job)
+
+    def status():
+        return json.loads(http("GET", f"/api/jobs/{job}")[1])
+
+    # 拼接中：可读行数推进到 2048（末段未好，未带 LF 的末行不开放）。
+    assert _wait(lambda: status()["readable_lines"] == 2048), "readable 2048"
+    assert status()["status"] == "RUNNING", "still assembling"
+    print("readable_lines while RUNNING:", status()["readable_lines"])
+
+    # 边拼边读：下载第 100..200 行，逐字节核对。
+    code, body = http("GET", f"/jobs/{job}/extract?start=100&end=200")
+    assert code == 200, (code, body[:200])
+    expect = b"".join(line_bytes(i) for i in range(100, 201))
+    assert body == expect, "extracted bytes mismatch"
+    print(f"extract 100..200 while RUNNING OK ({len(body)} bytes)")
+
+    # 越界：409 并提示当时可读行数。
+    code, body = http("GET", f"/jobs/{job}/extract?start=2048&end=2049")
+    j = json.loads(body)
+    assert code == 409 and j["ok"] is False and j["readable"] == 2048, (code, j)
+    print("out-of-range rejected while RUNNING:", j["reason"])
+
+    # 提取期间后续成员照常拼接：作业完成，末行开放。
+    assert _wait(lambda: status()["status"] == "DONE", timeout=20), "job done"
+    assert status()["readable_lines"] == 2049
+    code, body = http("GET", f"/jobs/{job}/extract?start=2049&end=2049")
+    assert code == 200 and body == tail, (code, body)
+    print("unterminated tail line readable after DONE:", body)
+
+    # 坏段隔离：直接损坏 archive.gz 的段 1 成员（保持长度不变）。
+    archive = os.path.join(DATA_DIR, job, "archive.gz")
+    index = os.path.join(DATA_DIR, job, "archive.index")
+    if not (os.path.exists(archive) and os.path.exists(index)):
+        print("SKIP corrupt-member smoke: 服务端数据目录不可达（", archive, "）")
+        print("LIVE SMOKE PASS")
+        return
+    entries = [tuple(map(int, ln.split())) for ln in open(index)]
+    with open(archive, "rb") as f:
+        good = f.read()
+    off, length, _, _ = entries[1]
+    bad = bytearray(good)
+    bad[off + 10 + (length - 18) // 2] ^= 0xFF
+    with open(archive, "wb") as f:
+        f.write(bad)
+    try:
+        code, body = http("GET", f"/jobs/{job}/extract?start=513&end=1024")
+        j = json.loads(body)
+        assert code == 422 and j.get("member") == 1, (code, j)
+        print("corrupt member reported:", j["reason"])
+        code, body = http("GET", f"/jobs/{job}/extract?start=1025&end=1536")
+        assert code == 200 and body == b"".join(
+            line_bytes(i) for i in range(1025, 1537)), (code, body[:120])
+        print("intact range after corrupt member still extracts OK")
+    finally:
+        with open(archive, "wb") as f:
+            f.write(good)
+    code, body = http("GET", f"/jobs/{job}/extract?start=513&end=1024")
+    assert code == 200, code
+    print("archive restored, range extracts again")
     print("LIVE SMOKE PASS")
 
 

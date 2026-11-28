@@ -42,6 +42,7 @@
     .k-redo { color: #fdba74; }
     .k-stale, .k-duplicate, .k-error { color: #fca5a5; }
     .k-done { color: #67e8f9; } .k-info, .k-debug { color: #94a3b8; }
+    .k-extract { color: #c4b5fd; }
     .muted { color: #64748b; font-size: 12px; }
     .held-box { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 8px;
                 padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
@@ -72,6 +73,24 @@
       </a>
       <span class="muted">解压后与原日志逐字节一致；归档含 {{ job.total_chunks }} 个 gzip 成员。</span>
     </p>
+  </div>
+
+  <div class="card">
+    <h2>按行提取日志原文（边拼边读）</h2>
+    <p class="muted">
+      行号从 1 起、按 LF 分行。拼接中只开放已写入 LF 的完整行（未带 LF 的末行等作业完成后再开放）；
+      每次按提取开始时的可读范围处理，越界会被拒绝并提示当时可读行数。
+      只从 archive.gz 读取，仅解压并完整校验与所选行相交的 gzip 成员；遇成员损坏整次失败并报段号。
+    </p>
+    <p>
+      当前可读 <b id="st-readable">{{ job.readable_lines }}</b> 行&emsp;
+      起始行 <input id="ex-start" type="number" min="1" value="1"
+                   style="width:90px;padding:5px;border:1px solid #cbd5e1;border-radius:6px">
+      结束行 <input id="ex-end" type="number" min="1" value="1"
+                   style="width:90px;padding:5px;border:1px solid #cbd5e1;border-radius:6px">
+      <button id="extract-btn" onclick="doExtract()">下载所选行原文</button>
+    </p>
+    <p class="muted" id="extract-msg"></p>
   </div>
 
   <div class="card" id="held-card" style="display:none">
@@ -121,6 +140,7 @@ async function refresh() {
   document.getElementById('st-progress-pct').textContent = (d.progress * 100).toFixed(1) + '%';
   document.getElementById('st-buffered').textContent = `${d.buffered} / ${d.max_buffered}`;
   document.getElementById('st-next').textContent = `${d.next_to_write} / ${d.total_chunks}`;
+  document.getElementById('st-readable').textContent = d.readable_lines;
   document.getElementById('bar').style.width = (d.progress * 100).toFixed(2) + '%';
   const btn = document.getElementById('download-btn');
   btn.disabled = !d.download_ready;
@@ -181,6 +201,33 @@ async function act(idx, name) {
   const res = await post(`/api/jobs/${JOB_ID}/chunks/${idx}/${name}`);
   if (res.ok === false) alert('操作失败：' + (res.reason || '未知原因'));
   refresh();
+}
+
+async function doExtract() {
+  const msg = document.getElementById('extract-msg');
+  const s = document.getElementById('ex-start').value;
+  const e = document.getElementById('ex-end').value;
+  msg.textContent = '提取中……';
+  const r = await fetch(`/jobs/${JOB_ID}/extract?start=${s}&end=${e}`);
+  const ctype = r.headers.get('Content-Type') || '';
+  if (ctype.includes('application/json')) {
+    const d = await r.json();
+    msg.textContent = '提取失败：' + (d.reason || ('HTTP ' + r.status));
+    return;
+  }
+  const blob = await r.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  const cd = r.headers.get('Content-Disposition') || '';
+  const m = cd.match(/filename=([^;]+)/);
+  a.download = m ? m[1] : 'extract.log';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  msg.textContent = `已下载第 ${r.headers.get('X-Extract-Start')}..` +
+    `${r.headers.get('X-Extract-End')} 行（提取开始时可读 ` +
+    `${r.headers.get('X-Readable-Lines')} 行），共 ${blob.size} 字节`;
 }
 
 refresh();
