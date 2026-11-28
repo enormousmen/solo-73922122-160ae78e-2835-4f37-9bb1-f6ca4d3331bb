@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>日志归档 · 双执行器 gzip 切段压缩</title>
+  <style>
+    body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+           margin: 0; background: #f5f6f8; color: #1f2933; }
+    header { background: #1f3a5f; color: #fff; padding: 18px 28px; }
+    header h1 { margin: 0; font-size: 20px; }
+    header p { margin: 6px 0 0; font-size: 13px; opacity: .85; }
+    main { max-width: 980px; margin: 24px auto; padding: 0 16px; }
+    .card { background: #fff; border-radius: 10px; padding: 20px 24px;
+            box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 20px; }
+    h2 { font-size: 16px; margin: 0 0 14px; }
+    input[type=file] { margin: 8px 0; }
+    button { border: 0; border-radius: 6px; padding: 7px 14px; cursor: pointer;
+             font-size: 13px; background: #2563eb; color: #fff; }
+    button.secondary { background: #64748b; }
+    button.warn { background: #d97706; }
+    button.danger { background: #dc2626; }
+    button:disabled { background: #cbd5e1; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 8px 10px; border-bottom: 1px solid #e5e7eb; text-align: left; }
+    th { color: #475569; font-weight: 600; }
+    .state { display: inline-block; padding: 2px 9px; border-radius: 999px;
+             font-size: 12px; font-weight: 600; }
+    .PENDING { background: #e2e8f0; color: #334155; }
+    .RUNNING { background: #fef3c7; color: #92400e; }
+    .DONE { background: #dbeafe; color: #1e40af; }
+    .ASSEMBLED { background: #d1fae5; color: #065f46; }
+    .bar { background: #e5e7eb; border-radius: 999px; height: 14px; overflow: hidden; }
+    .bar > div { height: 100%; background: #16a34a; transition: width .4s; }
+    .stat { display: flex; gap: 28px; flex-wrap: wrap; margin-bottom: 14px; }
+    .stat div b { font-size: 22px; display: block; }
+    .stat span { font-size: 12px; color: #64748b; }
+    .events { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+              max-height: 260px; overflow-y: auto; background: #0f172a;
+              color: #cbd5e1; border-radius: 8px; padding: 12px; }
+    .events .k-dispatch { color: #93c5fd; }
+    .events .k-receive { color: #86efac; }
+    .events .k-assemble { color: #6ee7b7; }
+    .events .k-hold, .events .k-held { color: #fcd34d; }
+    .events .k-redo { color: #fdba74; }
+    .events .k-stale, .events .k-duplicate, .events .k-error { color: #fca5a5; }
+    .events .k-done { color: #67e8f9; }
+    .muted { color: #64748b; font-size: 12px; }
+    a.joblink { color: #2563eb; text-decoration: none; font-weight: 600; }
+    .badge { padding: 2px 8px; border-radius: 6px; font-size: 12px; }
+    .badge.RUNNING { background: #fef3c7; color: #92400e; }
+    .badge.DONE { background: #d1fae5; color: #065f46; }
+    code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>日志归档服务</h1>
+  <p>固定 {{ chunk_kib }} KiB 切段（末段可不足）· 两个本地执行器并行 gzip · 每段一个 gzip 成员 · 按原段序拼接</p>
+</header>
+<main>
+  <div class="card">
+    <h2>上传日志</h2>
+    <form action="{{ url_for('create_job') }}" method="post" enctype="multipart/form-data">
+      <input type="file" name="logfile" required>
+      <p class="muted">单文件上限 {{ max_upload_mib }} MiB。可选测试钩子：
+        <code>slow=段号:秒,段号:秒</code> 让指定段压缩变慢以制造乱序。</p>
+      <input type="text" name="slow" placeholder="例如 0:2,3:1"
+             style="width:220px;padding:6px;border:1px solid #cbd5e1;border-radius:6px">
+      <button type="submit">上传并归档</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>作业列表</h2>
+    {% if jobs %}
+    <table>
+      <thead><tr><th>作业</th><th>原始文件</th><th>段数</th><th>状态</th><th>创建时间</th></tr></thead>
+      <tbody>
+      {% for j in jobs %}
+        <tr>
+          <td><a class="joblink" href="{{ url_for('job_page', job_id=j.job_id) }}">{{ j.job_id }}</a></td>
+          <td>{{ j.original_name }}</td>
+          <td>{{ j.total_chunks }}</td>
+          <td><span class="badge {{ j.status }}">{{ j.status }}</span></td>
+          <td class="muted">{{ j.created_at | round(1) }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">还没有作业。</p>
+    {% endif %}
+  </div>
+</main>
+</body>
+</html>

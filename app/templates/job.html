@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>作业 {{ job.job_id }} · 日志归档</title>
+  <style>
+    body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+           margin: 0; background: #f5f6f8; color: #1f2933; }
+    header { background: #1f3a5f; color: #fff; padding: 18px 28px; }
+    header a { color: #bfdbfe; text-decoration: none; font-size: 13px; }
+    header h1 { margin: 6px 0 0; font-size: 19px; }
+    main { max-width: 1080px; margin: 24px auto; padding: 0 16px; }
+    .card { background: #fff; border-radius: 10px; padding: 20px 24px;
+            box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 20px; }
+    h2 { font-size: 16px; margin: 0 0 14px; }
+    button { border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer;
+             font-size: 12px; background: #2563eb; color: #fff; margin: 1px; }
+    button.warn { background: #d97706; }
+    button.danger { background: #dc2626; }
+    button:disabled { background: #cbd5e1; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 7px 8px; border-bottom: 1px solid #e5e7eb; text-align: left; }
+    th { color: #475569; font-weight: 600; }
+    .state { display: inline-block; padding: 2px 9px; border-radius: 999px;
+             font-size: 12px; font-weight: 600; }
+    .PENDING { background: #e2e8f0; color: #334155; }
+    .RUNNING { background: #fef3c7; color: #92400e; }
+    .DONE { background: #dbeafe; color: #1e40af; }
+    .ASSEMBLED { background: #d1fae5; color: #065f46; }
+    .bar { background: #e5e7eb; border-radius: 999px; height: 16px; overflow: hidden; }
+    .bar > div { height: 100%; background: #16a34a; transition: width .4s; }
+    .stat { display: flex; gap: 30px; flex-wrap: wrap; margin-bottom: 16px; }
+    .stat b { font-size: 24px; display: block; }
+    .stat span { font-size: 12px; color: #64748b; }
+    .buffer-warn { color: #b45309; }
+    .events { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+              max-height: 300px; overflow-y: auto; background: #0f172a;
+              color: #cbd5e1; border-radius: 8px; padding: 12px; }
+    .k-dispatch { color: #93c5fd; } .k-receive { color: #86efac; }
+    .k-assemble { color: #6ee7b7; } .k-hold, .k-held { color: #fcd34d; }
+    .k-redo { color: #fdba74; }
+    .k-stale, .k-duplicate, .k-error { color: #fca5a5; }
+    .k-done { color: #67e8f9; } .k-info, .k-debug { color: #94a3b8; }
+    .muted { color: #64748b; font-size: 12px; }
+    .held-box { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 8px;
+                padding: 12px 16px; margin-bottom: 16px; font-size: 13px; }
+  </style>
+</head>
+<body>
+<header>
+  <a href="{{ url_for('index') }}">← 返回作业列表</a>
+  <h1>作业 {{ job.job_id }} · {{ job.original_name }}</h1>
+</header>
+<main>
+  <div class="card">
+    <div class="stat">
+      <div><b id="st-status">{{ job.status }}</b><span>作业状态</span></div>
+      <div><b id="st-progress-pct">{{ '%.1f' % (job.progress * 100) }}%</b>
+           <span>拼接进度（{{ job.assembled_bytes }} / {{ job.input_size }} 字节）</span></div>
+      <div><b id="st-buffered">{{ job.buffered }} / {{ job.max_buffered }}</b>
+           <span>暂存段数（已接收、等前段）</span></div>
+      <div><b id="st-next">{{ job.next_to_write }} / {{ job.total_chunks }}</b>
+           <span>下一个待拼接段号</span></div>
+    </div>
+    <div class="bar"><div id="bar" style="width: {{ '%.2f' % (job.progress * 100) }}%"></div></div>
+    <p style="margin-top:14px">
+      <a id="download-link" href="{{ url_for('download', job_id=job.job_id) }}">
+        <button id="download-btn" {% if not job.download_ready %}disabled{% endif %}>
+          下载 gzip 归档（全部拼好后可用）
+        </button>
+      </a>
+      <span class="muted">解压后与原日志逐字节一致；归档含 {{ job.total_chunks }} 个 gzip 成员。</span>
+    </p>
+  </div>
+
+  <div class="card" id="held-card" style="display:none">
+    <h2>暂扣中的完成回报</h2>
+    <div id="held-list"></div>
+  </div>
+
+  <div class="card">
+    <h2>段视图（可人工干预）</h2>
+    <p class="muted">
+      <b>暂扣</b>：挂起该段下一次完成回报；<b>补做</b>：作废旧 attempt，让空闲的另一个执行器重压；
+      <b>放行</b>：释放被暂扣的旧回报——若该段已由补做完成，旧回报作为迟到结果丢弃，不覆盖、不重复写。
+    </p>
+    <table>
+      <thead><tr>
+        <th>段号</th><th>状态</th><th>attempt</th><th>最近执行器</th>
+        <th>暂扣</th><th>操作</th>
+      </tr></thead>
+      <tbody id="chunk-rows"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>事件流</h2>
+    <div class="events" id="events"></div>
+  </div>
+</main>
+
+<script>
+const JOB_ID = {{ job.job_id | tojson }};
+const HELD = new Map();  // idx -> held record
+
+async function post(url) {
+  const r = await fetch(url, {method: 'POST'});
+  return r.json().catch(() => ({ok: false, reason: 'HTTP ' + r.status}));
+}
+
+function stateLabel(s) {
+  return {PENDING:'待派工', RUNNING:'执行中', DONE:'已接收/暂存', ASSEMBLED:'已拼接'}[s] || s;
+}
+
+async function refresh() {
+  const r = await fetch(`/api/jobs/${JOB_ID}`);
+  const d = await r.json();
+
+  document.getElementById('st-status').textContent = d.status;
+  document.getElementById('st-progress-pct').textContent = (d.progress * 100).toFixed(1) + '%';
+  document.getElementById('st-buffered').textContent = `${d.buffered} / ${d.max_buffered}`;
+  document.getElementById('st-next').textContent = `${d.next_to_write} / ${d.total_chunks}`;
+  document.getElementById('bar').style.width = (d.progress * 100).toFixed(2) + '%';
+  const btn = document.getElementById('download-btn');
+  btn.disabled = !d.download_ready;
+  document.getElementById('st-buffered').className =
+      d.buffered >= d.max_buffered ? 'buffer-warn' : '';
+
+  // 暂扣区
+  HELD.clear();
+  d.held.forEach(h => HELD.set(h.idx, h));
+  const heldCard = document.getElementById('held-card');
+  const heldList = document.getElementById('held-list');
+  if (d.held.length === 0) {
+    heldCard.style.display = 'none';
+  } else {
+    heldCard.style.display = '';
+    heldList.innerHTML = d.held.map(h => `
+      <div class="held-box">
+        段 ${h.idx}：attempt ${h.attempt}，执行器 ${h.worker}，
+        ${h.arrived ? (h.superseded ? '回报已到达，但已被补做取代（放行将丢弃）' : '回报已暂扣，等待放行')
+                    : '已设卡，等待回报到达'}
+        <button class="warn" onclick="act(${h.idx},'release')">放行旧回报</button>
+      </div>`).join('');
+  }
+
+  // 段表
+  document.getElementById('chunk-rows').innerHTML = d.chunks.map(c => {
+    const held = HELD.get(c.idx);
+    const canHold = (c.state === 'PENDING' || c.state === 'RUNNING') && !held;
+    const canRedo = c.state === 'PENDING' || c.state === 'RUNNING';
+    const canRelease = !!held;
+    return `<tr>
+      <td>${c.idx}</td>
+      <td><span class="state ${c.state}">${stateLabel(c.state)}</span></td>
+      <td>${c.attempt}</td>
+      <td>${c.last_worker === null ? '—' : '执行器 ' + c.last_worker}</td>
+      <td>${held ? '是' : '否'}</td>
+      <td>
+        <button class="warn" ${canHold ? '' : 'disabled'}
+                onclick="act(${c.idx},'hold')">暂扣</button>
+        <button class="danger" ${canRedo ? '' : 'disabled'}
+                onclick="act(${c.idx},'redo')">补做</button>
+        <button ${canRelease ? '' : 'disabled'}
+                onclick="act(${c.idx},'release')">放行</button>
+      </td>
+    </tr>`;
+  }).join('');
+
+  // 事件流（最新在底，自动滚底）
+  const box = document.getElementById('events');
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
+  box.innerHTML = d.events.map(e =>
+    `<div><span class="muted">${new Date(e.at*1000).toLocaleTimeString()}</span>
+     <span class="k-${e.kind}">[${e.kind}]</span> ${e.message}</div>`).join('');
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function act(idx, name) {
+  const res = await post(`/api/jobs/${JOB_ID}/chunks/${idx}/${name}`);
+  if (res.ok === false) alert('操作失败：' + (res.reason || '未知原因'));
+  refresh();
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
